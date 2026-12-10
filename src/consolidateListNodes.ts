@@ -245,7 +245,7 @@ function resolveJointInfo(
 function canJoinListNodes(one: Node, two: Node): boolean {
   return !!(
     one.type === two.type &&
-    one.attrs.indent === two.attrs.indent &&
+    Number(one.attrs.indent || 0) === Number(two.attrs.indent || 0) &&
     isListNode(one) &&
     isListNode(two)
   );

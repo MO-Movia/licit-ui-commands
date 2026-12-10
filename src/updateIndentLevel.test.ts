@@ -1,6 +1,6 @@
 import { updateIndentLevel, setNodeIndentMarkup, setListNodeIndent } from './updateIndentLevel';
 import { Mark, Node, Schema } from 'prosemirror-model';
-import { EditorState } from 'prosemirror-state';
+import { EditorState, TextSelection } from 'prosemirror-state';
 import { Transform } from 'prosemirror-transform';
 import { BLOCKQUOTE, HEADING, LIST_ITEM, PARAGRAPH } from './NodeNames';
 import * as consolidateListNodes from './consolidateListNodes';
@@ -680,5 +680,143 @@ describe('updateIndentLevel', () => {
     jest.spyOn(isListNode, 'isListNode').mockReturnValue(true) as unknown as Node;
     const test = setListNodeIndent(state, tr1, mockschema, 0, 1);
     expect(test).toBeTruthy();
+  });
+});
+
+
+describe('updateIndentLevel absolute mode and numeric normalization', () => {
+  beforeEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const indentSchema = new Schema({
+    nodes: {
+      doc: { content: 'block+' },
+      paragraph: {
+        attrs: {
+          indent: { default: null },
+          overriddenIndent: { default: null },
+          overriddenIndentValue: { default: null },
+        },
+        content: 'text*',
+        group: 'block',
+      },
+      ordered_list: {
+        attrs: {
+          indent: { default: 0 },
+          start: { default: 1 },
+          counterReset: { default: null },
+          following: { default: null },
+          name: { default: null },
+        },
+        content: 'list_item+',
+        group: 'block',
+      },
+      list_item: {
+        content: 'paragraph block*',
+        defining: true,
+      },
+      text: { inline: true },
+    },
+    marks: {
+      'mark-text-selection': {
+        attrs: { id: { default: null } },
+        inclusive: false,
+      },
+    },
+  });
+
+  function listDocument(listIndent: unknown, text = 'alpha') {
+    return indentSchema.node('doc', null, [
+      indentSchema.node('ordered_list', { indent: listIndent }, [
+        indentSchema.node('list_item', null, [
+          indentSchema.node('paragraph', { indent: 2 }, [indentSchema.text(text)]),
+        ]),
+      ]),
+      indentSchema.node('paragraph', null, [indentSchema.text('tail')]),
+    ]);
+  }
+
+  function firstParagraph(doc: Node): { node: Node; pos: number } {
+    let result: { node: Node; pos: number };
+    doc.descendants((node, pos) => {
+      if (!result && node.type.name === 'paragraph') {
+        result = { node, pos };
+        return false;
+      }
+      return !result;
+    });
+    return result;
+  }
+
+  function stateWithParagraphSelection(doc: Node) {
+    const state = EditorState.create({ schema: indentSchema, doc });
+    const paragraph = firstParagraph(doc);
+    const selection = TextSelection.create(
+      doc,
+      paragraph.pos + 1,
+      paragraph.pos + 1 + paragraph.node.content.size
+    );
+    return { state, tr: state.tr.setSelection(selection) };
+  }
+
+  it('treats absolute indentation as the target level instead of a delta', () => {
+    const doc = listDocument(7);
+    const { state, tr } = stateWithParagraphSelection(doc);
+
+    const result = updateIndentLevel(state, tr, indentSchema, 2, null, { mode: 'absolute' });
+
+    const lists: Node[] = [];
+    result.tr.doc.descendants((node) => {
+      if (node.type.name === 'ordered_list') {
+        lists.push(node);
+      }
+      return true;
+    });
+    expect(result.docChanged).toBe(true);
+    expect(lists).toHaveLength(1);
+    expect(lists[0].attrs.indent).toBe(2);
+    expect(typeof lists[0].attrs.indent).toBe('number');
+  });
+
+  it('does not restructure or consolidate a list whose numeric indent already matches the absolute target', () => {
+    const doc = listDocument(7);
+    const { state, tr } = stateWithParagraphSelection(doc);
+
+    const result = updateIndentLevel(state, tr, indentSchema, 7, null, { mode: 'absolute' });
+
+    expect(result.docChanged).toBe(false);
+    expect(result.tr.steps).toHaveLength(0);
+    expect(result.tr.doc.toJSON()).toEqual(doc.toJSON());
+  });
+
+  it('keeps delta indentation relative by default', () => {
+    const doc = listDocument(2);
+    const { state, tr } = stateWithParagraphSelection(doc);
+
+    const result = updateIndentLevel(state, tr, indentSchema, -1, null);
+
+    const list = result.tr.doc.firstChild;
+    expect(result.docChanged).toBe(true);
+    expect(list.attrs.indent).toBe(1);
+    expect(typeof list.attrs.indent).toBe('number');
+  });
+
+  it('joins adjacent lists with numerically equal indent values even when legacy types differ', () => {
+    const makeList = (indent: unknown, text: string) => indentSchema.node('ordered_list', { indent }, [
+      indentSchema.node('list_item', null, [
+        indentSchema.node('paragraph', null, [indentSchema.text(text)]),
+      ]),
+    ]);
+    const doc = indentSchema.node('doc', null, [
+      makeList(1, 'one'),
+      makeList('1', 'two'),
+    ]);
+    const state = EditorState.create({ schema: indentSchema, doc });
+
+    const tr = consolidateListNodes.consolidateListNodes(state.tr);
+
+    expect(tr.doc.childCount).toBe(1);
+    expect(tr.doc.firstChild.textContent).toBe('onetwo');
   });
 });
