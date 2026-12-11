@@ -3,14 +3,16 @@ import { Transform } from 'prosemirror-transform';
 import { EditorView } from 'prosemirror-view';
 import * as React from 'react';
 import { UICommand } from '@modusoperandi/licit-doc-attrs-step';
-import { updateIndentLevel } from './updateIndentLevel';
+import { updateIndentLevel, UpdateIndentOptions } from './updateIndentLevel';
 
 export class IndentCommand extends UICommand {
   _delta: number;
+  _options?: UpdateIndentOptions;
 
-  constructor(delta: number) {
+  constructor(delta: number, options?: UpdateIndentOptions) {
     super();
     this._delta = delta;
+    this._options = options;
   }
 
   isActive = (_state: EditorState): boolean => {
@@ -25,7 +27,7 @@ export class IndentCommand extends UICommand {
     const { selection, schema } = state;
     let { tr } = state;
     tr = tr.setSelection(selection);
-    const trx = updateIndentLevel(state, tr, schema, this._delta, _view);
+    const trx = updateIndentLevel(state, tr, schema, this._delta, _view, this._options);
     if (trx.docChanged) {
       // set the value of overriddenIndent to true if the user override the indent style.
       const nodePos = (trx.tr as Transaction).selection.$from.before(1);
@@ -56,10 +58,20 @@ export class IndentCommand extends UICommand {
     to: number
   ): Transform => {
     const { schema } = state;
-    tr = (tr as Transaction).setSelection(
-      TextSelection.create(tr.doc, from, to)
-    );
-    const trx = updateIndentLevel(state, tr, schema, this._delta, null);
+    const docSize = tr.doc?.content?.size;
+    if (typeof docSize !== 'number' || from < 0 || to < from || from > docSize) {
+      return tr;
+    }
+    const selectionFrom = Math.min(from + 1, docSize);
+    const selectionTo = Math.max(selectionFrom, Math.min(to, docSize));
+    try {
+      tr = (tr as Transaction).setSelection(
+        TextSelection.create(tr.doc, selectionFrom, selectionTo)
+      );
+    } catch {
+      return tr;
+    }
+    const trx = updateIndentLevel(state, tr, schema, this._delta, null, this._options);
     return trx.tr;
   };
 
@@ -70,7 +82,7 @@ export class IndentCommand extends UICommand {
     _to: number
   ): Transform => {
     const { schema } = state;
-    const trx = updateIndentLevel(state, tr, schema, this._delta, null);
+    const trx = updateIndentLevel(state, tr, schema, this._delta, null, this._options);
     return trx.tr;
   };
 
