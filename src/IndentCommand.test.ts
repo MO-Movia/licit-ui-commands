@@ -79,6 +79,21 @@ describe('IndentCommand', () => {
     expect(command.executeCustom(state, tr, 0, 1)).toBeDefined();
   });
 
+  it('ignores a custom range outside the current document instead of throwing', () => {
+    const doc = schema1.node('doc', null, [
+      schema1.node('paragraph', null, [schema1.text('test')]),
+    ]);
+    const state = EditorState.create({ schema: schema1, doc });
+    const tr = state.tr;
+    const outOfRange = tr.doc.content.size + 1;
+
+    let result: Transform;
+    expect(() => {
+      result = command.executeCustom(state, tr, outOfRange, outOfRange + 1);
+    }).not.toThrow();
+    expect(result).toBe(tr);
+  });
+
   it('should not render label', () => {
     expect(command.renderLabel()).toBeNull();
   });

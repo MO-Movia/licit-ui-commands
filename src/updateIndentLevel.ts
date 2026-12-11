@@ -19,24 +19,63 @@ type UpdateIntendType = {
   docChanged: boolean;
 };
 
+export type IndentMode = 'delta' | 'absolute';
+
+export type UpdateIndentOptions = {
+  mode?: IndentMode;
+};
+
+function numericIndent(value: unknown): number {
+  const numericValue = Number(value);
+  return Number.isFinite(numericValue) ? numericValue : 0;
+}
+
+function targetIndent(
+  currentIndent: unknown,
+  delta: number,
+  mode: IndentMode
+): number {
+  const numericDelta = numericIndent(delta);
+  const target = mode === 'absolute'
+    ? numericDelta
+    : numericIndent(currentIndent) + numericDelta;
+  return clamp(MIN_INDENT_LEVEL, target, MAX_INDENT_LEVEL);
+}
+
+function listIndentNeedsUpdate(
+  tr: Transform,
+  pos: number,
+  delta: number,
+  mode: IndentMode
+): boolean {
+  const listNode = tr.doc?.nodeAt(pos);
+  if (!listNode || !isListNode(listNode)) {
+    return false;
+  }
+  return targetIndent(listNode.attrs.indent, delta, mode) !== numericIndent(listNode.attrs.indent);
+}
+
 export function updateIndentLevel(
   state: EditorState,
   tr: Transform,
   schema: Schema,
   delta: number,
-  view: EditorView
+  view: EditorView,
+  options?: UpdateIndentOptions
 ): UpdateIntendType {
   const { doc, selection } = tr as Transaction;
   if (!doc || !selection) {
     return { tr, docChanged: false };
   }
 
+  const mode = options?.mode ?? 'delta';
   const { nodes } = schema;
   const listNodePoses = [];
   const blockquote = nodes[BLOCKQUOTE];
   const heading = nodes[HEADING];
   const paragraph = nodes[PARAGRAPH];
   const allowedNodeTypes = new Set([blockquote, heading, paragraph]);
+  let docChanged = false;
   if (isColumnCellSelected(selection)) {
     const positions = getSelectedCellPositions(selection);
     if (positions.length > 0) {
@@ -45,7 +84,9 @@ export function updateIndentLevel(
         if (!node) return;
         findParagraphsInNode(node, pos, (paraNode, paraPos) => {
           if (allowedNodeTypes.has(paraNode.type)) {
-            tr = setNodeIndentMarkup(state, tr, paraPos, delta, view).tr;
+            const result = setNodeIndentMarkup(state, tr, paraPos, delta, view, options);
+            tr = result.tr;
+            docChanged = docChanged || result.docChanged;
           } else if (isListNode(paraNode)) {
             // List is tricky, we'll handle it later.
             listNodePoses.push(paraPos);
@@ -59,7 +100,9 @@ export function updateIndentLevel(
     doc.nodesBetween(from, to, (node, pos) => {
       const nodeType = node.type;
       if (allowedNodeTypes.has(nodeType)) {
-        tr = setNodeIndentMarkup(state, tr, pos, delta, view).tr;
+        const result = setNodeIndentMarkup(state, tr, pos, delta, view, options);
+        tr = result.tr;
+        docChanged = docChanged || result.docChanged;
         return false;
       } else if (isListNode(node)) {
         // List is tricky, we'll handle it later.
@@ -72,9 +115,17 @@ export function updateIndentLevel(
 
 
   if (!listNodePoses.length) {
-    return { tr, docChanged: true };
+    return { tr, docChanged };
   }
 
+  const hasListIndentChange = listNodePoses.some((pos) =>
+    listIndentNeedsUpdate(tr, pos, delta, mode)
+  );
+  if (!hasListIndentChange) {
+    return { tr, docChanged };
+  }
+
+  let listDocChanged = false;
   tr = transformAndPreserveTextSelection(tr, schema, (memo) => {
     const { schema } = memo;
     let tr2 = memo.tr;
@@ -82,13 +133,16 @@ export function updateIndentLevel(
       .sort(compareNumber)
       .reverse()
       .forEach((pos) => {
-        tr2 = setListNodeIndent(state, tr2, schema, pos, delta);
+        tr2 = setListNodeIndent(state, tr2, schema, pos, delta, options);
+        listDocChanged = true;
       });
-    tr2 = consolidateListNodes(tr2 as Transaction);
+    if (listDocChanged) {
+      tr2 = consolidateListNodes(tr2 as Transaction);
+    }
     return tr2;
   });
 
-  return { tr, docChanged: true };
+  return { tr, docChanged: docChanged || listDocChanged };
 }
 
 export function setListNodeIndent(
@@ -96,7 +150,8 @@ export function setListNodeIndent(
   tr: Transform,
   schema: Schema,
   pos: number,
-  delta: number
+  delta: number,
+  options?: UpdateIndentOptions
 ): Transform {
   const listItem = schema.nodes[LIST_ITEM];
   const listNode = tr?.doc?.nodeAt(pos);
@@ -104,12 +159,9 @@ export function setListNodeIndent(
     return tr;
   }
 
-  const indentNew = String(clamp(
-    MIN_INDENT_LEVEL,
-    Number(listNode.attrs.indent) + delta,
-    MAX_INDENT_LEVEL)
-  );
-  if (indentNew === listNode.attrs.indent) {
+  const mode = options?.mode ?? 'delta';
+  const indentNew = targetIndent(listNode.attrs.indent, delta, mode);
+  if (indentNew === numericIndent(listNode.attrs.indent)) {
     return tr;
   }
 
@@ -121,7 +173,7 @@ export function setListNodeIndent(
   // It wont satisfy the list hve childrens
 
   if (from <= pos && to >= pos) {
-    return setNodeIndentMarkup(state, tr, pos, delta).tr;
+    return setNodeIndentMarkup(state, tr, pos, delta, undefined, options).tr;
   }
 
   const listNodeType = listNode.type;
@@ -188,30 +240,28 @@ export function setNodeIndentMarkup(
   tr: Transform,
   pos: number,
   delta: number,
-  _view?: EditorView
+  _view?: EditorView,
+  options?: UpdateIndentOptions
 ): UpdateIntendType {
-  const retVal = true;
   if (!tr.doc) {
     return { tr, docChanged: false };
   }
   const node = tr.doc.nodeAt(pos);
   if (!node) {
-    return { tr, docChanged: retVal };
+    return { tr, docChanged: false };
   }
-  const indent = String(clamp(
-    MIN_INDENT_LEVEL,
-    Number(node.attrs.indent || 0) + delta,
-    MAX_INDENT_LEVEL)
-  );
+  const mode = options?.mode ?? 'delta';
+  const indent = targetIndent(node.attrs.indent || 0, delta, mode);
+  const currentIndent = numericIndent(node.attrs.indent || 0);
 
-  if (indent === node.attrs.indent) {
+  if (indent === currentIndent) {
     return { tr, docChanged: false };
   }
   const nodeAttrs = {
     ...node.attrs,
     indent,
-    overriddenIndent: indent != node.attrs.indent,
-    overriddenIndentValue: (indent != node.attrs.indent) ? indent : null
+    overriddenIndent: indent !== currentIndent,
+    overriddenIndentValue: (indent !== currentIndent) ? indent : null
   };
   tr = tr.setNodeMarkup(pos, node.type, nodeAttrs, node.marks);
   return { tr, docChanged: true };
